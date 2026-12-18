@@ -14,6 +14,7 @@ pub fn path(port: u16) -> Option<PathBuf> {
 
 /// Keeps `token` as the one of `port`, readable by the user alone (on Unix, a 0600 file in a 0700
 /// folder; elsewhere the per-user folder's own rights). A file left by an earlier run is replaced.
+/// Rename replaces the file whole, on Windows too.
 pub fn write(port: u16, token: &str) -> std::io::Result<PathBuf> {
     let path = path(port).ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no per-user data folder"))?;
     let Some(folder) = path.parent() else { return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "no folder for the token")) };
@@ -31,9 +32,12 @@ pub fn write(port: u16, token: &str) -> std::io::Result<PathBuf> {
     }
     #[cfg(not(unix))]
     new.recursive(true).create(folder)?;
-    // Taken away first, so the new file is made with the rights above rather than an old one's.
-    std::fs::remove_file(&path).or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e) })?;
-    file.open(&path)?.write_all(token.as_bytes())?;
+    // Written whole beside it and then renamed over it, so a client reads the old token or the new
+    // one, never an empty file; the new file is made with the rights above, not an old one's.
+    let new_file = path.with_extension("token.new");
+    std::fs::remove_file(&new_file).or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e) })?;
+    file.open(&new_file)?.write_all(token.as_bytes())?;
+    std::fs::rename(&new_file, &path)?;
     Ok(path)
 }
 

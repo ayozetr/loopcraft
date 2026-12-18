@@ -96,7 +96,6 @@ fn serve_connection(stream: TcpStream, token: &str, limit: u64, requests: Sender
         let message =
             match std::str::from_utf8(&line).map_err(|e| e.to_string()).and_then(|text| serde_json::from_str::<Value>(text).map_err(|e| e.to_string())) {
                 Ok(message) => message,
-                Err(_) if line.trim_ascii().is_empty() => continue,
                 Err(e) => return refused(&mut writer, Value::Null, format!("not JSON: {e}")),
             };
         let id = message.get("id").cloned().unwrap_or(Value::Null);
@@ -123,27 +122,22 @@ fn new_token() -> Result<String, getrandom::Error> {
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
-/// Listens on localhost only, and only to clients that send the token it keeps for the user (see
-/// `loopcraft_engine::control_token`): the control channel can do anything the user can.
-fn start_control(port: u16, requests: Sender<ControlRequest>, ctx: egui::Context) {
-    let listener = match TcpListener::bind(("127.0.0.1", port)) {
-        Ok(l) => l,
-        Err(e) => {
-            eprintln!("loopcraft: control channel: cannot listen on port {port}: {e}");
-            return;
-        }
-    };
-    // After the port is ours: an app already on it keeps its token.
-    let token = match new_token()
-        .map_err(|e| e.to_string())
-        .and_then(|token| loopcraft_engine::control_token::write(port, &token).map(|_| token).map_err(|e| e.to_string()))
-    {
-        Ok(token) => Arc::<str>::from(token),
-        Err(e) => {
-            eprintln!("loopcraft: control channel: cannot keep its token, so it stays closed: {e}");
-            return;
-        }
-    };
+/// Opens the control port on localhost, with a new token the app keeps for the user (see
+/// `loopcraft_engine::control_token`): the control channel can do anything the user can. The token
+/// is in its file before the port takes a connection, so a client that reaches the port reads this
+/// one; and an app already on the port keeps its own. The error says why the channel stays closed.
+fn open_control(port: u16) -> Result<(TcpListener, Arc<str>), String> {
+    if TcpStream::connect_timeout(&(std::net::Ipv4Addr::LOCALHOST, port).into(), std::time::Duration::from_millis(500)).is_ok() {
+        return Err(format!("port {port} is already in use"));
+    }
+    let token = new_token().map_err(|e| format!("cannot make its token: {e}"))?;
+    loopcraft_engine::control_token::write(port, &token).map_err(|e| format!("cannot keep its token: {e}"))?;
+    let listener = TcpListener::bind(("127.0.0.1", port)).map_err(|e| format!("cannot listen on port {port}: {e}"))?;
+    Ok((listener, token.into()))
+}
+
+/// Serves each connection to the control port on a thread of its own.
+fn serve_control(listener: TcpListener, token: Arc<str>, requests: Sender<ControlRequest>, ctx: egui::Context) {
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
             let (token, requests, ctx) = (token.clone(), requests.clone(), ctx.clone());
@@ -254,6 +248,22 @@ fn main() -> eframe::Result {
     if let Err(e) = opened {
         eprintln!("loopcraft: {e}");
     }
+    let control = control.and_then(|port| {
+        open_control(port)
+            .inspect_err(|e| {
+                eprintln!("loopcraft: control channel: {e}");
+                // The release build has no console on Windows: the box is where this can be read.
+                if interactive {
+                    rfd::MessageDialog::new()
+                        .set_level(rfd::MessageLevel::Warning)
+                        .set_title("LoopCraft control channel")
+                        .set_description(format!("The control channel on port {port} stays closed: {e}. LoopCraft opens without it."))
+                        .set_buttons(rfd::MessageButtons::Ok)
+                        .show();
+                }
+            })
+            .ok()
+    });
     // The output opens with the first frame, from the saved audio settings; the input when a take starts.
     let input = Arc::new(Mutex::new(String::new()));
     let clock = Arc::new(song_clock::SongClock::default());
@@ -318,9 +328,9 @@ fn main() -> eframe::Result {
             if chrome {
                 app = app.with_custom_chrome();
             }
-            if let Some(port) = control {
+            if let Some((listener, token)) = control {
                 let (tx, rx) = mpsc::channel();
-                start_control(port, tx, cc.egui_ctx.clone());
+                serve_control(listener, token, tx, cc.egui_ctx.clone());
                 app = app.with_control(rx);
             }
             Ok(Box::new(app))
@@ -366,8 +376,9 @@ mod control_tests {
     fn a_request_without_the_token_is_refused_and_ends_the_connection() {
         // As much as the limit with no newline in it: a line that goes on past what the app reads.
         let long = format!("{{\"id\": 1, \"method\": \"ui.text\", \"token\": \"secret\", \"params\": {{\"text\": \"{}", "x".repeat(64));
-        let refused: [&[u8]; 5] = [
+        let refused: [&[u8]; 6] = [
             b"{\"id\": 1, \"method\": \"file.save\", \"params\": {\"path\": \"/tmp/x\"}}\n",
+            b"  \t\n",
             b"{\"id\": 1, \"method\": \"file.save\", \"token\": \"wrong\"}\n",
             b"{\"id\": 1, \"method\": \"file.save\", \"token\": 7}\n",
             b"POST / HTTP/1.1\n",
@@ -379,6 +390,47 @@ mod control_tests {
             assert!(reply["ok"] == false && closed, "{reply} for {}", String::from_utf8_lossy(line));
             assert!(received.try_recv().is_err(), "carried out: {}", String::from_utf8_lossy(line));
         }
+    }
+
+    /// A port nothing listens on.
+    fn free_port() -> u16 {
+        TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+    }
+
+    #[test]
+    fn a_client_that_reaches_the_port_reads_the_token_it_asks_for() {
+        loopcraft_engine::scope::isolate();
+        // A restart, with the token of an earlier run in the file, and a first start, with none.
+        for earlier in [Some("an earlier run's"), None] {
+            let port = free_port();
+            let file = loopcraft_engine::control_token::path(port).unwrap();
+            if let Some(token) = earlier {
+                loopcraft_engine::control_token::write(port, token).unwrap();
+            }
+            // Reads the file the moment the port answers, as the bridge does.
+            let client = std::thread::spawn(move || {
+                let until = std::time::Instant::now() + Duration::from_secs(10);
+                while std::time::Instant::now() < until {
+                    if TcpStream::connect(("127.0.0.1", port)).is_ok() {
+                        return std::fs::read_to_string(&file).ok();
+                    }
+                }
+                None
+            });
+            let (_listener, token) = super::open_control(port).unwrap();
+            assert_eq!(client.join().unwrap().as_deref(), Some(&*token), "after {earlier:?}");
+        }
+    }
+
+    #[test]
+    fn an_app_already_on_the_port_keeps_its_token() {
+        loopcraft_engine::scope::isolate();
+        let theirs = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = theirs.local_addr().unwrap().port();
+        loopcraft_engine::control_token::write(port, "theirs").unwrap();
+        let error = super::open_control(port).unwrap_err();
+        assert!(error.contains("already in use"), "{error}");
+        assert_eq!(loopcraft_engine::control_token::read(port).unwrap(), "theirs");
     }
 
     #[test]

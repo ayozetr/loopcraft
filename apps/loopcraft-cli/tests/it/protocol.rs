@@ -80,6 +80,23 @@ fn control_prints_the_reply_or_fails_with_the_apps_message() {
 }
 
 #[test]
+fn control_and_mcp_arguments_are_checked_first() {
+    for args in [
+        vec!["control", "99999", "engine.inspect"],
+        vec!["control", "port", "engine.inspect"],
+        vec!["control", "9878"],
+        vec!["control", "9878", "engine.inspect", "{not json"],
+        vec!["mcp", "--bridge", "9878", "--demo"],
+        vec!["mcp", "--bridge", "9878", "song.loopproj"],
+        vec!["mcp", "--bridge", "port"],
+    ] {
+        let got = invoke(args.iter().copied());
+        assert_eq!((got.code, got.out.as_str()), (2, ""), "{args:?}: {}", got.err);
+        assert!(got.err.starts_with("error: "), "{args:?}: {}", got.err);
+    }
+}
+
+#[test]
 fn control_without_the_apps_token_sends_nothing_and_says_where_it_looked() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
