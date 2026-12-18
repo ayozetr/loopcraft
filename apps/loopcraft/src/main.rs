@@ -140,6 +140,7 @@ fn new_token() -> Result<String, getrandom::Error> {
 
 /// An open control port: its listener, its token, and the hold on the port (see
 /// `loopcraft_engine::control_token::hold`) the app keeps while it listens.
+#[derive(Debug)]
 struct Control {
     listener: TcpListener,
     token: Arc<str>,
