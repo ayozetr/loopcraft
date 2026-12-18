@@ -603,6 +603,10 @@ mod control_tests {
         let mut idle = TcpStream::connect(("127.0.0.1", port)).unwrap();
         let mut turned_away = TcpStream::connect(("127.0.0.1", port)).unwrap();
         assert!(closed(&mut turned_away));
+        // At once, not when its time is up: the idle one, which came first, is still open.
+        idle.set_nonblocking(true).unwrap();
+        assert_eq!(idle.peek(&mut [0]).map_err(|e| e.kind()), Err(std::io::ErrorKind::WouldBlock));
+        idle.set_nonblocking(false).unwrap();
         // The idle one is closed when its time is up, which gives the place back.
         let started = std::time::Instant::now();
         assert!(closed(&mut idle) && started.elapsed() < Duration::from_secs(5));
