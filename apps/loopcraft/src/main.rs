@@ -127,11 +127,16 @@ fn new_token() -> Result<String, getrandom::Error> {
 /// is in its file before the port takes a connection, so a client that reaches the port reads this
 /// one; and an app already on the port keeps its own. The error says why the channel stays closed.
 fn open_control(port: u16) -> Result<(TcpListener, Arc<str>), String> {
+    open_control_keeping(port, |token| loopcraft_engine::control_token::write(port, token).map(drop))
+}
+
+/// [`open_control`], with what keeps the token.
+fn open_control_keeping(port: u16, keep: impl FnOnce(&str) -> std::io::Result<()>) -> Result<(TcpListener, Arc<str>), String> {
     if TcpStream::connect_timeout(&(std::net::Ipv4Addr::LOCALHOST, port).into(), std::time::Duration::from_millis(500)).is_ok() {
         return Err(format!("port {port} is already in use"));
     }
     let token = new_token().map_err(|e| format!("cannot make its token: {e}"))?;
-    loopcraft_engine::control_token::write(port, &token).map_err(|e| format!("cannot keep its token: {e}"))?;
+    keep(&token).map_err(|e| format!("cannot keep its token: {e}"))?;
     let listener = TcpListener::bind(("127.0.0.1", port)).map_err(|e| format!("cannot listen on port {port}: {e}"))?;
     Ok((listener, token.into()))
 }
@@ -420,6 +425,19 @@ mod control_tests {
             let (_listener, token) = super::open_control(port).unwrap();
             assert_eq!(client.join().unwrap().as_deref(), Some(&*token), "after {earlier:?}");
         }
+    }
+
+    #[test]
+    fn the_token_is_kept_before_the_port_takes_a_connection() {
+        let port = free_port();
+        let mut listening = None;
+        let (_listener, token) = super::open_control_keeping(port, |_| {
+            listening = Some(TcpStream::connect(("127.0.0.1", port)).is_ok());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!((listening, token.len()), (Some(false), 64));
+        assert!(TcpStream::connect(("127.0.0.1", port)).is_ok());
     }
 
     #[test]
