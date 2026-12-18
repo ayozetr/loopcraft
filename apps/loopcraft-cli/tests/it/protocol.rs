@@ -65,8 +65,15 @@ fn control_prints_the_reply_or_fails_with_the_apps_message() {
         let port = port.to_string();
         let server = std::thread::spawn(move || {
             let (stream, _) = listener.accept().unwrap();
+            let mut lines = BufReader::new(stream.try_clone().unwrap());
+            // The bridge first sends the token alone, as the app's channel lets it.
+            let mut hello = String::new();
+            lines.read_line(&mut hello).unwrap();
+            let hello: serde_json::Value = serde_json::from_str(&hello).unwrap();
+            assert!(hello["token"] == "the app's token" && hello.get("method").is_none(), "{hello}");
+            writeln!(&stream, r#"{{"id":0,"ok":true,"result":null}}"#).unwrap();
             let mut request = String::new();
-            BufReader::new(stream.try_clone().unwrap()).read_line(&mut request).unwrap();
+            lines.read_line(&mut request).unwrap();
             let request: serde_json::Value = serde_json::from_str(&request).unwrap();
             writeln!(&stream, "{reply}").unwrap();
             request

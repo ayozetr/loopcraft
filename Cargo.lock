@@ -2416,6 +2416,7 @@ dependencies = [
  "log",
  "loopcraft-audio",
  "loopcraft-audiofile",
+ "loopcraft-automation",
  "loopcraft-dsp",
  "loopcraft-engine",
  "loopcraft-midi",

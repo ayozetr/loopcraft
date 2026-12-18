@@ -12,7 +12,7 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use loopcraft_engine::{CHANNEL_STATE_EXTENSION, MIXER_STATE_EXTENSION, PROJECT_EXTENSION, Session};
 use loopcraft_ui_egui::{ControlRequest, FileDialog, LoopcraftApp};
@@ -78,12 +78,37 @@ fn pick_file(dialog: FileDialog) -> Option<String> {
 /// connection, so a client cannot fill the app's memory with one that never ends.
 const MAX_REQUEST: u64 = 16 << 20;
 
+/// Reads a control connection, and fails with `TimedOut` once `until` has passed, however slowly
+/// the bytes come: each read waits only for what is left of the time.
+struct Before {
+    stream: TcpStream,
+    until: Option<Instant>,
+}
+
+impl Read for Before {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if let Some(until) = self.until {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "no request with the token in time"));
+            }
+            self.stream.set_read_timeout(Some(left))?;
+        }
+        self.stream.read(buf)
+    }
+}
+
+/// How long an error answer may take to go out to a client that does not read it.
+const REFUSAL_WRITE: Duration = Duration::from_secs(1);
+
 /// One control connection: JSON lines in, JSON lines out, each request answered by the UI thread.
 /// Each request carries the channel's `token`: one without it, or a line that is not JSON (such
 /// as an HTTP request a web page sent) or is too long, is answered with an error and ends the
-/// connection, and is never carried out. Until its first request with the token the connection
-/// holds `waiting`, one of the few places for connections not yet known to be the user's, and
-/// the stream's read timeout ends it; after that request it lets go of both.
+/// connection, and is never carried out. A request with the token and no `method` only opens the
+/// connection (the bridge sends one first) and is answered with `null`. Until its first request
+/// with the token the connection holds `waiting`, one of the few places for connections not yet
+/// known to be the user's, and must send that request before the place's time is up; after it
+/// the connection lets go of both. A refused connection gives its place back before it answers.
 fn serve_connection(
     stream: TcpStream,
     token: &str,
@@ -93,7 +118,7 @@ fn serve_connection(
     ctx: egui::Context,
 ) -> std::io::Result<()> {
     let mut writer = stream.try_clone()?;
-    let mut reader = BufReader::new(stream);
+    let mut reader = BufReader::new(Before { stream, until: waiting.as_ref().map(|place| place.until) });
     // Declared after the stream, so dropped before it: the place is free by the time the client sees the end.
     let mut place = waiting;
     let mut line = Vec::new();
@@ -102,25 +127,30 @@ fn serve_connection(
         if (&mut reader).take(limit).read_until(b'\n', &mut line)? == 0 {
             return Ok(());
         }
-        let refused = |writer: &mut TcpStream, id: Value, error: String| writeln!(writer, "{}", json!({"id": id, "ok": false, "error": error}));
+        let mut refused = |id: Value, error: String| {
+            drop(place.take());
+            writer.set_write_timeout(Some(REFUSAL_WRITE))?;
+            writeln!(writer, "{}", json!({"id": id, "ok": false, "error": error}))
+        };
         if line.last() != Some(&b'\n') && line.len() as u64 == limit {
-            return refused(&mut writer, Value::Null, format!("a request is limited to {limit} bytes"));
+            return refused(Value::Null, format!("a request is limited to {limit} bytes"));
         }
         let message =
             match std::str::from_utf8(&line).map_err(|e| e.to_string()).and_then(|text| serde_json::from_str::<Value>(text).map_err(|e| e.to_string())) {
                 Ok(message) => message,
-                Err(e) => return refused(&mut writer, Value::Null, format!("not JSON: {e}")),
+                Err(e) => return refused(Value::Null, format!("not JSON: {e}")),
             };
         let id = message.get("id").cloned().unwrap_or(Value::Null);
         if !message["token"].as_str().is_some_and(|given| loopcraft_engine::control_token::matches(token, given)) {
-            return refused(
-                &mut writer,
-                id,
-                "no or wrong \"token\": send the one the app keeps for this port (`loopcraft-cli` does; see docs/agents.md)".into(),
-            );
+            return refused(id, "no or wrong \"token\": send the one the app keeps for this port (`loopcraft-cli` does; see docs/agents.md)".into());
         }
         if place.take().is_some() {
+            reader.get_mut().until = None;
             writer.set_read_timeout(None)?;
+        }
+        if message.get("method").is_none() {
+            writeln!(writer, "{}", json!({"id": id, "ok": true, "result": null}))?;
+            continue;
         }
         let method = message["method"].as_str().unwrap_or_default();
         let params = message.get("params").cloned().unwrap_or(json!({}));
@@ -181,12 +211,15 @@ struct Limits {
 
 const LIMITS: Limits = Limits { waiting: 8, first_request: Duration::from_secs(10) };
 
-/// One of the [`Limits::waiting`] places, given back when it is dropped.
-struct Waiting(Arc<AtomicUsize>);
+/// One of the [`Limits::waiting`] places, given back when it is dropped, and when its time is up.
+struct Waiting {
+    taken: Arc<AtomicUsize>,
+    until: Instant,
+}
 
 impl Drop for Waiting {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
+        self.taken.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -226,11 +259,7 @@ fn accept_control(
             waiting.fetch_sub(1, Ordering::SeqCst);
             continue;
         }
-        let place = Waiting(waiting.clone());
-        if let Err(e) = stream.set_read_timeout(Some(limits.first_request)) {
-            log::debug!("control connection closed: {e}");
-            continue;
-        }
+        let place = Waiting { taken: waiting.clone(), until: Instant::now() + limits.first_request };
         let (token, requests, ctx) = (token.clone(), requests.clone(), ctx.clone());
         let work = Box::new(move || {
             if let Err(e) = serve_connection(stream, &token, MAX_REQUEST, Some(place), requests, ctx) {
@@ -648,6 +677,65 @@ mod control_tests {
         }
         // And it no longer holds the waiting place.
         assert_eq!(carried_out(port, "secret", &received)["ok"], true);
+    }
+
+    /// Takes connections to a new port as the app does, with `limits`; the requests that get through
+    /// arrive on the receiver.
+    fn port_with(limits: super::Limits) -> (u16, mpsc::Receiver<loopcraft_ui_egui::ControlRequest>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (requests, received) = mpsc::channel();
+        std::thread::spawn(move || {
+            let token: std::sync::Arc<str> = "secret".into();
+            super::accept_control(&listener, &token, limits, &requests, &egui::Context::default(), |work| {
+                std::thread::spawn(work);
+                Ok(())
+            });
+        });
+        (port, received)
+    }
+
+    #[test]
+    fn a_slow_or_refused_connection_gives_its_place_back_in_time() {
+        let (port, received) = port_with(super::Limits { waiting: 1, first_request: Duration::from_millis(300) });
+        // A byte every 50 ms and never a whole line: the time is up for the request as a whole.
+        let mut slow = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let mut dribble = slow.try_clone().unwrap();
+        std::thread::spawn(move || {
+            while dribble.write_all(b"{").is_ok() {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        });
+        let started = std::time::Instant::now();
+        slow.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let _ = std::io::Read::read_to_end(&mut slow, &mut Vec::new());
+        assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+        std::thread::sleep(Duration::from_millis(100));
+        // A refused client that never reads an answer too long for the socket's buffers.
+        let mut deaf = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        writeln!(deaf, "{}", json!({"id": "x".repeat(8 << 20), "method": "engine.inspect", "token": "wrong"})).unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(carried_out(port, "secret", &received)["ok"], true);
+        drop(deaf);
+    }
+
+    #[test]
+    fn a_bridged_mcp_session_idle_past_the_first_request_time_still_reaches_the_app() {
+        loopcraft_engine::scope::isolate();
+        let (port, received) = port_with(super::Limits { waiting: 1, first_request: Duration::from_millis(200) });
+        loopcraft_engine::control_token::write(port, "secret").unwrap();
+        let mut bridge = loopcraft_automation::Bridge::connect(port).unwrap();
+        // Answered by the MCP server itself, without the app.
+        for method in ["initialize", "tools/list"] {
+            let reply = loopcraft_automation::handle_message(&mut bridge, &json!({"jsonrpc": "2.0", "id": 1, "method": method})).unwrap();
+            assert!(reply.get("result").is_some(), "{reply}");
+        }
+        std::thread::sleep(Duration::from_millis(500));
+        let app = std::thread::spawn(move || received.recv_timeout(Duration::from_secs(10)).unwrap().reply.send(json!({"ok": true, "result": 7})).unwrap());
+        let call = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "inspect"}});
+        let reply = loopcraft_automation::handle_message(&mut bridge, &call).unwrap();
+        app.join().unwrap();
+        assert_eq!(reply["result"]["isError"], false, "{reply}");
     }
 
     #[test]
