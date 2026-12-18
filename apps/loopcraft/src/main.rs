@@ -7,7 +7,7 @@
 //! ```
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
@@ -72,31 +72,59 @@ fn pick_file(dialog: FileDialog) -> Option<String> {
     picked.map(|p| p.to_string_lossy().into_owned())
 }
 
+/// The longest request the control channel reads, newline included: a line past it ends the
+/// connection, so a client cannot fill the app's memory with one that never ends.
+const MAX_REQUEST: u64 = 16 << 20;
+
 /// One control connection: JSON lines in, JSON lines out, each request answered by the UI thread.
-fn serve_connection(stream: TcpStream, requests: Sender<ControlRequest>, ctx: egui::Context) -> std::io::Result<()> {
+/// Each request carries the channel's `token`: one without it, or a line that is not JSON (such
+/// as an HTTP request a web page sent) or is too long, is answered with an error and ends the
+/// connection, and is never carried out.
+fn serve_connection(stream: TcpStream, token: &str, limit: u64, requests: Sender<ControlRequest>, ctx: egui::Context) -> std::io::Result<()> {
     let mut writer = stream.try_clone()?;
-    for line in BufReader::new(stream).lines() {
-        let line = line?;
-        if line.trim().is_empty() {
-            continue;
+    let mut reader = BufReader::new(stream);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        if (&mut reader).take(limit).read_until(b'\n', &mut line)? == 0 {
+            return Ok(());
         }
-        let reply = match serde_json::from_str::<Value>(&line) {
-            Ok(message) => {
-                let method = message["method"].as_str().unwrap_or_default();
-                let params = message.get("params").cloned().unwrap_or(json!({}));
-                // Fails fast, with the reason, while the window isn't being drawn.
-                let mut reply = loopcraft_ui_egui::ask(&requests, method, params, || ctx.request_repaint());
-                reply["id"] = message.get("id").cloned().unwrap_or(Value::Null);
-                reply
-            }
-            Err(e) => json!({"ok": false, "error": format!("not JSON: {e}")}),
-        };
+        let refused = |writer: &mut TcpStream, id: Value, error: String| writeln!(writer, "{}", json!({"id": id, "ok": false, "error": error}));
+        if line.last() != Some(&b'\n') && line.len() as u64 == limit {
+            return refused(&mut writer, Value::Null, format!("a request is limited to {limit} bytes"));
+        }
+        let message =
+            match std::str::from_utf8(&line).map_err(|e| e.to_string()).and_then(|text| serde_json::from_str::<Value>(text).map_err(|e| e.to_string())) {
+                Ok(message) => message,
+                Err(_) if line.trim_ascii().is_empty() => continue,
+                Err(e) => return refused(&mut writer, Value::Null, format!("not JSON: {e}")),
+            };
+        let id = message.get("id").cloned().unwrap_or(Value::Null);
+        if !message["token"].as_str().is_some_and(|given| loopcraft_engine::control_token::matches(token, given)) {
+            return refused(
+                &mut writer,
+                id,
+                "no or wrong \"token\": send the one the app keeps for this port (`loopcraft-cli` does; see docs/agents.md)".into(),
+            );
+        }
+        let method = message["method"].as_str().unwrap_or_default();
+        let params = message.get("params").cloned().unwrap_or(json!({}));
+        // Fails fast, with the reason, while the window isn't being drawn.
+        let mut reply = loopcraft_ui_egui::ask(&requests, method, params, || ctx.request_repaint());
+        reply["id"] = id;
         writeln!(writer, "{reply}")?;
     }
-    Ok(())
 }
 
-/// Listens on localhost only: the control channel can do anything the user can.
+/// A new random token for the control channel, in hex.
+fn new_token() -> Result<String, getrandom::Error> {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes)?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// Listens on localhost only, and only to clients that send the token it keeps for the user (see
+/// `loopcraft_engine::control_token`): the control channel can do anything the user can.
 fn start_control(port: u16, requests: Sender<ControlRequest>, ctx: egui::Context) {
     let listener = match TcpListener::bind(("127.0.0.1", port)) {
         Ok(l) => l,
@@ -105,11 +133,22 @@ fn start_control(port: u16, requests: Sender<ControlRequest>, ctx: egui::Context
             return;
         }
     };
+    // After the port is ours: an app already on it keeps its token.
+    let token = match new_token()
+        .map_err(|e| e.to_string())
+        .and_then(|token| loopcraft_engine::control_token::write(port, &token).map(|_| token).map_err(|e| e.to_string()))
+    {
+        Ok(token) => Arc::<str>::from(token),
+        Err(e) => {
+            eprintln!("loopcraft: control channel: cannot keep its token, so it stays closed: {e}");
+            return;
+        }
+    };
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
-            let (requests, ctx) = (requests.clone(), ctx.clone());
+            let (token, requests, ctx) = (token.clone(), requests.clone(), ctx.clone());
             std::thread::spawn(move || {
-                if let Err(e) = serve_connection(stream, requests, ctx) {
+                if let Err(e) = serve_connection(stream, &token, MAX_REQUEST, requests, ctx) {
                     log::debug!("control connection ended: {e}");
                 }
             });
@@ -287,4 +326,73 @@ fn main() -> eframe::Result {
             Ok(Box::new(app))
         }),
     )
+}
+
+#[cfg(test)]
+mod control_tests {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use serde_json::{Value, json};
+
+    use super::serve_connection;
+
+    /// A connection to a control channel that keeps `token` and reads lines up to `limit`; the
+    /// requests that get through arrive on the receiver.
+    fn channel(token: &'static str, limit: u64) -> (TcpStream, mpsc::Receiver<loopcraft_ui_egui::ControlRequest>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let (stream, _) = listener.accept().unwrap();
+        let (requests, received) = mpsc::channel();
+        std::thread::spawn(move || serve_connection(stream, token, limit, requests, egui::Context::default()));
+        (client, received)
+    }
+
+    /// Sends `line` and reads the reply, and whether the app closed the connection after it.
+    fn send(client: &mut TcpStream, line: &[u8]) -> (Value, bool) {
+        client.write_all(line).unwrap();
+        let mut reader = BufReader::new(client.try_clone().unwrap());
+        let mut reply = String::new();
+        reader.read_line(&mut reply).unwrap();
+        let mut rest = String::new();
+        let closed = reader.read_line(&mut rest).is_ok_and(|n| n == 0);
+        (serde_json::from_str(&reply).unwrap(), closed)
+    }
+
+    #[test]
+    fn a_request_without_the_token_is_refused_and_ends_the_connection() {
+        // As much as the limit with no newline in it: a line that goes on past what the app reads.
+        let long = format!("{{\"id\": 1, \"method\": \"ui.text\", \"token\": \"secret\", \"params\": {{\"text\": \"{}", "x".repeat(64));
+        let refused: [&[u8]; 5] = [
+            b"{\"id\": 1, \"method\": \"file.save\", \"params\": {\"path\": \"/tmp/x\"}}\n",
+            b"{\"id\": 1, \"method\": \"file.save\", \"token\": \"wrong\"}\n",
+            b"{\"id\": 1, \"method\": \"file.save\", \"token\": 7}\n",
+            b"POST / HTTP/1.1\n",
+            &long.as_bytes()[..64],
+        ];
+        for line in refused {
+            let (mut client, received) = channel("secret", 64);
+            let (reply, closed) = send(&mut client, line);
+            assert!(reply["ok"] == false && closed, "{reply} for {}", String::from_utf8_lossy(line));
+            assert!(received.try_recv().is_err(), "carried out: {}", String::from_utf8_lossy(line));
+        }
+    }
+
+    #[test]
+    fn a_request_with_the_token_is_carried_out() {
+        let (mut client, received) = channel("secret", 64);
+        let answer = std::thread::spawn(move || {
+            let request = received.recv_timeout(Duration::from_secs(10)).unwrap();
+            assert_eq!((request.method.as_str(), &request.params), ("engine.inspect", &json!({})));
+            request.reply.send(json!({"ok": true, "result": 7})).unwrap();
+        });
+        client.write_all(b"{\"id\": 3, \"method\": \"engine.inspect\", \"token\": \"secret\"}\n").unwrap();
+        let mut reply = String::new();
+        BufReader::new(client.try_clone().unwrap()).read_line(&mut reply).unwrap();
+        answer.join().unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&reply).unwrap(), json!({"id": 3, "ok": true, "result": 7}));
+    }
 }

@@ -31,6 +31,8 @@ rfd = { workspace = true }
 cpal = { workspace = true }
 # The app window's handle, which plugin editor windows belong to.
 raw-window-handle = "0.6"
+# The control channel's token: random bytes from the system. Already in the tree through ahash.
+getrandom = "0.3"
 log = { workspace = true }
 
 # MIDI ports. The library has no FreeBSD backend, so that build goes without them.

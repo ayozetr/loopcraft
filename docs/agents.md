@@ -326,12 +326,20 @@ scripts are `menu.scripts.run.<name>` and the folder `menu.scripts.folder`.
 `loopcraft --control <port>` listens on localhost. One JSON object per line:
 
 ```json
-{"id": 1, "method": "ui.click", "params": {"id": "rack.0.step4"}}
+{"id": 1, "method": "ui.click", "params": {"id": "rack.0.step4"}, "token": "…"}
 ```
 
 answers `{"id": 1, "ok": true, "result": …}`. The methods are documented at the top of
 [`crates/ui-egui/src/control.rs`](../crates/ui-egui/src/control.rs). `loopcraft-cli control <port>
 <method> [params]` sends one request.
+
+The channel can do anything you can, so it answers only requests that carry its `token`. As it
+starts listening, the app writes a new random one to `control/<port>.token` in LoopCraft's per-user
+data folder (`~/.local/share/loopcraft` on Linux, `~/Library/Application Support/LoopCraft` on
+macOS, `%LOCALAPPDATA%\LoopCraft` on Windows), which only you can read. `loopcraft-cli control` and
+`mcp --bridge` read it from there. A request without the token, a line that is not JSON and one
+longer than 16 MiB get an error, and the connection ends there. If the file can't be written, the
+channel stays closed and the app says why.
 
 Requests are answered in the app's frames. Some systems draw no frames for a window nobody can see
 (minimised or hidden, or the screen off or locked: a Wayland compositor stops asking for them), and
