@@ -340,9 +340,13 @@ macOS, `%LOCALAPPDATA%\LoopCraft` on Windows), which only you can read. `loopcra
 `mcp --bridge` read it from there. The file is written whole before the port takes a connection,
 so a client that reaches the port reads the token of the app on it. A request without the token, a
 line that is not JSON (a blank one included) and one longer than 16 MiB get an error, and the
-connection ends there. If the port is already taken or the token can't be written, the channel stays
-closed, the token of an app already on the port is left as it is, and LoopCraft says why in a
-message box as it opens.
+connection ends there. At most eight connections at a time may be waiting for their first request
+with the token, and each has ten seconds to send it; one past the eighth is closed at once. While it
+listens, the app holds the port in `control/<port>.lock` beside the token, so of two copies started
+with the same port only the one that listens writes its token. If the port is already taken, by
+another LoopCraft or anything else, or the token can't be written, the channel stays closed, the
+token of an app already on the port is left as it is, and LoopCraft says why in a message box as it
+opens.
 
 Requests are answered in the app's frames. Some systems draw no frames for a window nobody can see
 (minimised or hidden, or the screen off or locked: a Wayland compositor stops asking for them), and

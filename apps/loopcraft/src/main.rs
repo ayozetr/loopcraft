@@ -9,8 +9,10 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use loopcraft_engine::{CHANNEL_STATE_EXTENSION, MIXER_STATE_EXTENSION, PROJECT_EXTENSION, Session};
 use loopcraft_ui_egui::{ControlRequest, FileDialog, LoopcraftApp};
@@ -79,10 +81,21 @@ const MAX_REQUEST: u64 = 16 << 20;
 /// One control connection: JSON lines in, JSON lines out, each request answered by the UI thread.
 /// Each request carries the channel's `token`: one without it, or a line that is not JSON (such
 /// as an HTTP request a web page sent) or is too long, is answered with an error and ends the
-/// connection, and is never carried out.
-fn serve_connection(stream: TcpStream, token: &str, limit: u64, requests: Sender<ControlRequest>, ctx: egui::Context) -> std::io::Result<()> {
+/// connection, and is never carried out. Until its first request with the token the connection
+/// holds `waiting`, one of the few places for connections not yet known to be the user's, and
+/// the stream's read timeout ends it; after that request it lets go of both.
+fn serve_connection(
+    stream: TcpStream,
+    token: &str,
+    limit: u64,
+    waiting: Option<Waiting>,
+    requests: Sender<ControlRequest>,
+    ctx: egui::Context,
+) -> std::io::Result<()> {
     let mut writer = stream.try_clone()?;
     let mut reader = BufReader::new(stream);
+    // Declared after the stream, so dropped before it: the place is free by the time the client sees the end.
+    let mut place = waiting;
     let mut line = Vec::new();
     loop {
         line.clear();
@@ -106,6 +119,9 @@ fn serve_connection(stream: TcpStream, token: &str, limit: u64, requests: Sender
                 "no or wrong \"token\": send the one the app keeps for this port (`loopcraft-cli` does; see docs/agents.md)".into(),
             );
         }
+        if place.take().is_some() {
+            writer.set_read_timeout(None)?;
+        }
         let method = message["method"].as_str().unwrap_or_default();
         let params = message.get("params").cloned().unwrap_or(json!({}));
         // Fails fast, with the reason, while the window isn't being drawn.
@@ -122,37 +138,109 @@ fn new_token() -> Result<String, getrandom::Error> {
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
+/// An open control port: its listener, its token, and the hold on the port (see
+/// `loopcraft_engine::control_token::hold`) the app keeps while it listens.
+struct Control {
+    listener: TcpListener,
+    token: Arc<str>,
+    held: std::fs::File,
+}
+
 /// Opens the control port on localhost, with a new token the app keeps for the user (see
-/// `loopcraft_engine::control_token`): the control channel can do anything the user can. The token
-/// is in its file before the port takes a connection, so a client that reaches the port reads this
-/// one; and an app already on the port keeps its own. The error says why the channel stays closed.
-fn open_control(port: u16) -> Result<(TcpListener, Arc<str>), String> {
+/// `loopcraft_engine::control_token`): the control channel can do anything the user can. Only an
+/// app that holds the port goes on, so of two starting with the same port only one writes its
+/// token; and an app already on the port keeps its own. The token is in its file before the port
+/// takes a connection, so a client that reaches the port reads this one. The error says why the
+/// channel stays closed.
+fn open_control(port: u16) -> Result<Control, String> {
     open_control_keeping(port, |token| loopcraft_engine::control_token::write(port, token).map(drop))
 }
 
 /// [`open_control`], with what keeps the token.
-fn open_control_keeping(port: u16, keep: impl FnOnce(&str) -> std::io::Result<()>) -> Result<(TcpListener, Arc<str>), String> {
-    if TcpStream::connect_timeout(&(std::net::Ipv4Addr::LOCALHOST, port).into(), std::time::Duration::from_millis(500)).is_ok() {
+fn open_control_keeping(port: u16, keep: impl FnOnce(&str) -> std::io::Result<()>) -> Result<Control, String> {
+    let held = loopcraft_engine::control_token::hold(port)
+        .map_err(|e| format!("cannot hold port {port}: {e}"))?
+        .ok_or_else(|| format!("port {port} is already in use by another LoopCraft"))?;
+    if TcpStream::connect_timeout(&(std::net::Ipv4Addr::LOCALHOST, port).into(), Duration::from_millis(500)).is_ok() {
         return Err(format!("port {port} is already in use"));
     }
     let token = new_token().map_err(|e| format!("cannot make its token: {e}"))?;
     keep(&token).map_err(|e| format!("cannot keep its token: {e}"))?;
     let listener = TcpListener::bind(("127.0.0.1", port)).map_err(|e| format!("cannot listen on port {port}: {e}"))?;
-    Ok((listener, token.into()))
+    Ok(Control { listener, token: token.into(), held })
+}
+
+/// How many connections may wait at once for their first request with the token, and how long
+/// each may take to send it. A connection past the first is closed at once.
+#[derive(Clone, Copy)]
+struct Limits {
+    waiting: usize,
+    first_request: Duration,
+}
+
+const LIMITS: Limits = Limits { waiting: 8, first_request: Duration::from_secs(10) };
+
+/// One of the [`Limits::waiting`] places, given back when it is dropped.
+struct Waiting(Arc<AtomicUsize>);
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 /// Serves each connection to the control port on a thread of its own.
-fn serve_control(listener: TcpListener, token: Arc<str>, requests: Sender<ControlRequest>, ctx: egui::Context) {
-    std::thread::spawn(move || {
-        for stream in listener.incoming().flatten() {
-            let (token, requests, ctx) = (token.clone(), requests.clone(), ctx.clone());
-            std::thread::spawn(move || {
-                if let Err(e) = serve_connection(stream, &token, MAX_REQUEST, requests, ctx) {
-                    log::debug!("control connection ended: {e}");
-                }
-            });
-        }
+fn serve_control(control: Control, requests: Sender<ControlRequest>, ctx: egui::Context) {
+    let accepting = std::thread::Builder::new().name("control port".into()).spawn(move || {
+        let Control { listener, token, held: _held } = control;
+        accept_control(&listener, &token, LIMITS, &requests, &ctx, |work| std::thread::Builder::new().name("control connection".into()).spawn(work).map(drop));
     });
+    if let Err(e) = accepting {
+        log::warn!("the control channel stays closed: cannot start its thread: {e}");
+    }
+}
+
+/// Takes connections to `listener` for good, each served by `spawn`. One that finds every waiting
+/// place taken, or that `spawn` cannot start, is closed, and the next is taken as before.
+fn accept_control(
+    listener: &TcpListener,
+    token: &Arc<str>,
+    limits: Limits,
+    requests: &Sender<ControlRequest>,
+    ctx: &egui::Context,
+    spawn: impl Fn(Box<dyn FnOnce() + Send>) -> std::io::Result<()>,
+) {
+    let waiting = Arc::new(AtomicUsize::new(0));
+    for stream in listener.incoming() {
+        let stream = match stream {
+            Ok(stream) => stream,
+            Err(e) => {
+                // Such as too many open files: wait a little rather than spin.
+                log::debug!("control port: {e}");
+                std::thread::sleep(Duration::from_millis(50));
+                continue;
+            }
+        };
+        if waiting.fetch_add(1, Ordering::SeqCst) >= limits.waiting {
+            waiting.fetch_sub(1, Ordering::SeqCst);
+            continue;
+        }
+        let place = Waiting(waiting.clone());
+        if let Err(e) = stream.set_read_timeout(Some(limits.first_request)) {
+            log::debug!("control connection closed: {e}");
+            continue;
+        }
+        let (token, requests, ctx) = (token.clone(), requests.clone(), ctx.clone());
+        let work = Box::new(move || {
+            if let Err(e) = serve_connection(stream, &token, MAX_REQUEST, Some(place), requests, ctx) {
+                log::debug!("control connection ended: {e}");
+            }
+        });
+        // A thread that cannot start drops its work, which closes the connection and gives back its place.
+        if let Err(e) = spawn(work) {
+            log::warn!("control connection closed: cannot start its thread: {e}");
+        }
+    }
 }
 
 /// The app icon for the window, taskbar and Dock (assets/app-icon, regenerated by
@@ -333,9 +421,9 @@ fn main() -> eframe::Result {
             if chrome {
                 app = app.with_custom_chrome();
             }
-            if let Some((listener, token)) = control {
+            if let Some(control) = control {
                 let (tx, rx) = mpsc::channel();
-                serve_control(listener, token, tx, cc.egui_ctx.clone());
+                serve_control(control, tx, cc.egui_ctx.clone());
                 app = app.with_control(rx);
             }
             Ok(Box::new(app))
@@ -362,7 +450,7 @@ mod control_tests {
         client.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
         let (stream, _) = listener.accept().unwrap();
         let (requests, received) = mpsc::channel();
-        std::thread::spawn(move || serve_connection(stream, token, limit, requests, egui::Context::default()));
+        std::thread::spawn(move || serve_connection(stream, token, limit, None, requests, egui::Context::default()));
         (client, received)
     }
 
@@ -422,21 +510,22 @@ mod control_tests {
                 }
                 None
             });
-            let (_listener, token) = super::open_control(port).unwrap();
-            assert_eq!(client.join().unwrap().as_deref(), Some(&*token), "after {earlier:?}");
+            let control = super::open_control(port).unwrap();
+            assert_eq!(client.join().unwrap().as_deref(), Some(&*control.token), "after {earlier:?}");
         }
     }
 
     #[test]
     fn the_token_is_kept_before_the_port_takes_a_connection() {
+        loopcraft_engine::scope::isolate();
         let port = free_port();
         let mut listening = None;
-        let (_listener, token) = super::open_control_keeping(port, |_| {
+        let control = super::open_control_keeping(port, |_| {
             listening = Some(TcpStream::connect(("127.0.0.1", port)).is_ok());
             Ok(())
         })
         .unwrap();
-        assert_eq!((listening, token.len()), (Some(false), 64));
+        assert_eq!((listening, control.token.len()), (Some(false), 64));
         assert!(TcpStream::connect(("127.0.0.1", port)).is_ok());
     }
 
@@ -449,6 +538,109 @@ mod control_tests {
         let error = super::open_control(port).unwrap_err();
         assert!(error.contains("already in use"), "{error}");
         assert_eq!(loopcraft_engine::control_token::read(port).unwrap(), "theirs");
+    }
+
+    /// Sends one request with `token` and answers it from the app's side, as the bridge and the UI do.
+    fn carried_out(port: u16, token: &str, received: &mpsc::Receiver<loopcraft_ui_egui::ControlRequest>) -> Value {
+        let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        writeln!(client, "{}", json!({"id": 1, "method": "engine.inspect", "token": token})).unwrap();
+        received.recv_timeout(Duration::from_secs(10)).unwrap().reply.send(json!({"ok": true, "result": 7})).unwrap();
+        let mut reply = String::new();
+        BufReader::new(client).read_line(&mut reply).unwrap();
+        serde_json::from_str(&reply).unwrap()
+    }
+
+    #[test]
+    fn of_two_apps_starting_on_one_port_the_one_that_listens_keeps_its_token() {
+        loopcraft_engine::scope::isolate();
+        let port = free_port();
+        // The second app starts while the first is between keeping its token and listening.
+        let mut second = None;
+        let first = super::open_control_keeping(port, |token| {
+            loopcraft_engine::control_token::write(port, token)?;
+            second = Some(super::open_control(port).map(drop));
+            Ok(())
+        })
+        .unwrap();
+        let second = second.unwrap().unwrap_err();
+        assert!(second.contains("already in use by another LoopCraft"), "{second}");
+        // And a third once it listens.
+        assert!(super::open_control(port).is_err());
+        // A fresh client reads the first app's token, and the first app carries its request out.
+        assert_eq!(loopcraft_engine::control_token::read(port).unwrap(), *first.token);
+        let (requests, received) = mpsc::channel();
+        super::serve_control(first, requests, egui::Context::default());
+        let token = loopcraft_engine::control_token::read(port).unwrap();
+        assert_eq!(carried_out(port, &token, &received), json!({"id": 1, "ok": true, "result": 7}));
+    }
+
+    #[test]
+    fn a_full_or_failing_control_port_still_serves_a_later_request() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (requests, received) = mpsc::channel();
+        let limits = super::Limits { waiting: 1, first_request: Duration::from_millis(300) };
+        // The second thread the port asks for cannot be started.
+        let threads = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::spawn(move || {
+            let token: std::sync::Arc<str> = "secret".into();
+            super::accept_control(&listener, &token, limits, &requests, &egui::Context::default(), |work| {
+                if threads.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1 {
+                    return Err(std::io::Error::other("no more threads"));
+                }
+                std::thread::spawn(work);
+                Ok(())
+            });
+        });
+        let closed = |client: &mut TcpStream| {
+            client.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let mut rest = Vec::new();
+            std::io::Read::read_to_end(client, &mut rest).is_ok_and(|_| rest.is_empty())
+        };
+        // A connection that sends nothing takes the only waiting place; the next is closed at once.
+        let mut idle = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let mut turned_away = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        assert!(closed(&mut turned_away));
+        // The idle one is closed when its time is up, which gives the place back.
+        let started = std::time::Instant::now();
+        assert!(closed(&mut idle) && started.elapsed() < Duration::from_secs(5));
+        // One whose thread cannot start is closed, and the port takes the next. (Each place is
+        // given back as its connection's work is dropped, just after the client sees it end.)
+        std::thread::sleep(Duration::from_millis(200));
+        let mut no_thread = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        assert!(closed(&mut no_thread));
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(carried_out(port, "secret", &received), json!({"id": 1, "ok": true, "result": 7}));
+    }
+
+    #[test]
+    fn a_connection_that_sent_the_token_is_not_timed_out() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (requests, received) = mpsc::channel();
+        let limits = super::Limits { waiting: 1, first_request: Duration::from_millis(200) };
+        std::thread::spawn(move || {
+            let token: std::sync::Arc<str> = "secret".into();
+            super::accept_control(&listener, &token, limits, &requests, &egui::Context::default(), |work| {
+                std::thread::spawn(work);
+                Ok(())
+            });
+        });
+        let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let mut reader = BufReader::new(client.try_clone().unwrap());
+        for _ in 0..2 {
+            writeln!(client, "{}", json!({"id": 1, "method": "engine.inspect", "token": "secret"})).unwrap();
+            received.recv_timeout(Duration::from_secs(10)).unwrap().reply.send(json!({"ok": true, "result": 7})).unwrap();
+            let mut reply = String::new();
+            reader.read_line(&mut reply).unwrap();
+            assert_eq!(serde_json::from_str::<Value>(&reply).unwrap()["ok"], true);
+            // Longer than a connection may wait for its first request: this one has sent it.
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        // And it no longer holds the waiting place.
+        assert_eq!(carried_out(port, "secret", &received)["ok"], true);
     }
 
     #[test]

@@ -17,28 +17,50 @@ pub fn path(port: u16) -> Option<PathBuf> {
 /// Rename replaces the file whole, on Windows too.
 pub fn write(port: u16, token: &str) -> std::io::Result<PathBuf> {
     let path = path(port).ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no per-user data folder"))?;
-    let Some(folder) = path.parent() else { return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "no folder for the token")) };
+    let mut file = private_folder(&path)?;
+    // Written whole beside it and then renamed over it, so a client reads the old token or the new
+    // one, never an empty file; the new file is made with the rights above, not an old one's. Only
+    // the app that holds the port (`hold`) writes it, so two never write it at once.
+    let new_file = path.with_extension("token.new");
+    std::fs::remove_file(&new_file).or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e) })?;
+    file.create_new(true).open(&new_file)?.write_all(token.as_bytes())?;
+    std::fs::rename(&new_file, &path)?;
+    Ok(path)
+}
+
+/// Makes the folder `file` goes in, for the user alone (on Unix, 0700, also when it was there
+/// already), and the options that write `file` readable by the user alone.
+fn private_folder(file: &std::path::Path) -> std::io::Result<std::fs::OpenOptions> {
+    let Some(folder) = file.parent() else { return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "no folder for the token")) };
     let mut new = std::fs::DirBuilder::new();
-    let mut file = std::fs::OpenOptions::new();
-    file.write(true).create_new(true);
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
         new.mode(0o700);
-        file.mode(0o600);
+        options.mode(0o600);
         new.recursive(true).create(folder)?;
         // A folder made by an earlier version, or by hand, is closed to others too.
         std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o700))?;
     }
     #[cfg(not(unix))]
     new.recursive(true).create(folder)?;
-    // Written whole beside it and then renamed over it, so a client reads the old token or the new
-    // one, never an empty file; the new file is made with the rights above, not an old one's.
-    let new_file = path.with_extension("token.new");
-    std::fs::remove_file(&new_file).or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e) })?;
-    file.open(&new_file)?.write_all(token.as_bytes())?;
-    std::fs::rename(&new_file, &path)?;
-    Ok(path)
+    Ok(options)
+}
+
+/// Holds `port` for this app until the file it returns is dropped (or the app ends): an app opens
+/// a control port only while it holds it, so of two starting at once with the same port only one
+/// writes its token, and the other leaves the token of the one that listens alone. `None` when
+/// another app holds it.
+pub fn hold(port: u16) -> std::io::Result<Option<std::fs::File>> {
+    let path = path(port).ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no per-user data folder"))?;
+    let lock = private_folder(&path)?.create(true).truncate(false).open(path.with_extension("lock"))?;
+    match lock.try_lock() {
+        Ok(()) => Ok(Some(lock)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(e)) => Err(e),
+    }
 }
 
 /// The token of `port`, as the app running with it wrote it.
@@ -76,6 +98,16 @@ mod tests {
             write(9878, "third").unwrap();
             assert_eq!((mode(&at), mode(folder)), (0o600, 0o700));
         }
+    }
+
+    #[test]
+    fn one_app_at_a_time_holds_a_port() {
+        crate::scope::isolate();
+        let held = hold(9878).unwrap().unwrap();
+        assert!(hold(9878).unwrap().is_none());
+        assert!(hold(9879).unwrap().is_some());
+        drop(held);
+        assert!(hold(9878).unwrap().is_some());
     }
 
     #[test]
