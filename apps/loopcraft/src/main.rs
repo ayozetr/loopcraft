@@ -582,12 +582,13 @@ mod control_tests {
         let port = listener.local_addr().unwrap().port();
         let (requests, received) = mpsc::channel();
         let limits = super::Limits { waiting: 1, first_request: Duration::from_millis(300) };
-        // The second thread the port asks for cannot be started.
-        let threads = std::sync::atomic::AtomicUsize::new(0);
+        // The thread the port asks for while this is set cannot be started.
+        let no_threads = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let failing = no_threads.clone();
         std::thread::spawn(move || {
             let token: std::sync::Arc<str> = "secret".into();
             super::accept_control(&listener, &token, limits, &requests, &egui::Context::default(), |work| {
-                if threads.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1 {
+                if failing.swap(false, std::sync::atomic::Ordering::SeqCst) {
                     return Err(std::io::Error::other("no more threads"));
                 }
                 std::thread::spawn(work);
@@ -613,6 +614,7 @@ mod control_tests {
         // One whose thread cannot start is closed, and the port takes the next. (Each place is
         // given back as its connection's work is dropped, just after the client sees it end.)
         std::thread::sleep(Duration::from_millis(200));
+        no_threads.store(true, std::sync::atomic::Ordering::SeqCst);
         let mut no_thread = TcpStream::connect(("127.0.0.1", port)).unwrap();
         assert!(closed(&mut no_thread));
         std::thread::sleep(Duration::from_millis(200));
