@@ -51,6 +51,11 @@ pub fn claim_main_thread() {
 
 static WAKER: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
 
+/// Held by the tests that use the run loops' shared state (the files watched, the next timer, a
+/// wake left unanswered), so that one does not see another's.
+#[cfg(test)]
+pub(crate) static RUN_LOOP_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Sets what wakes the interface when a plugin leaves it work (a repaint request).
 pub fn set_waker(wake: impl Fn() + Send + Sync + 'static) {
     let _ = WAKER.set(Box::new(wake));

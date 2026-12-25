@@ -904,6 +904,7 @@ mod x11 {
 
         #[test]
         fn handlers_watching_the_same_file_let_go_of_it_one_at_a_time() {
+            let _run_loop = crate::RUN_LOOP_TESTS.lock().unwrap_or_else(PoisonError::into_inner);
             // A descriptor no other test watches.
             let fd = c_int::MAX - 7;
             let count = || WATCHED.lock().unwrap_or_else(PoisonError::into_inner).iter().filter(|&&w| w == fd).count();
@@ -1002,6 +1003,7 @@ mod x11 {
 
         #[test]
         fn the_earliest_timer_is_the_one_waited_for_until_the_next_idle() {
+            let _run_loop = crate::RUN_LOOP_TESTS.lock().unwrap_or_else(PoisonError::into_inner);
             let now = Instant::now();
             schedule(now + Duration::from_secs(9));
             schedule(now + Duration::from_secs(3));

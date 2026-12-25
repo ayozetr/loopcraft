@@ -740,6 +740,7 @@ fn host_extension<T>(plugin: *const clap_plugin, id: &CStr) -> *const T {
 #[cfg(all(unix, not(target_os = "macos")))]
 #[test]
 fn the_timers_and_files_a_plugin_registers_call_it_back_on_idle() {
+    let _run_loop = crate::RUN_LOOP_TESTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     use clap_sys::ext::posix_fd_support::{CLAP_POSIX_FD_ERROR, CLAP_POSIX_FD_READ, clap_host_posix_fd_support};
     use clap_sys::ext::timer_support::clap_host_timer_support;
     let _lib = library();
@@ -791,6 +792,7 @@ static WOKEN: AtomicU32 = AtomicU32::new(0);
 #[cfg(all(unix, not(target_os = "macos")))]
 #[test]
 fn a_registered_file_or_timer_wakes_the_interface_with_no_window_of_ours() {
+    let _run_loop = crate::RUN_LOOP_TESTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     use clap_sys::ext::posix_fd_support::{CLAP_POSIX_FD_ERROR, CLAP_POSIX_FD_READ, clap_host_posix_fd_support};
     use clap_sys::ext::timer_support::clap_host_timer_support;
     crate::set_waker(|| {

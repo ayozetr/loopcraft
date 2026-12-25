@@ -368,6 +368,19 @@ impl RunLoop {
     }
 }
 
+impl HostData {
+    /// Lets go of what the plugin left registered, without calling it: its files are no longer
+    /// watched and its timers no longer fire. For a plugin that is destroyed, or stopped by a
+    /// crash, which nothing would call back for them.
+    fn stop_run_loop(&self) {
+        let mut run_loop = self.run_loop.lock().unwrap_or_else(PoisonError::into_inner);
+        run_loop.timers.clear();
+        for file in std::mem::take(&mut run_loop.files) {
+            watch(file.fd, file.flags, false);
+        }
+    }
+}
+
 /// `flags` ask to read, and for nothing but reading and errors. Errors alone are refused: the
 /// editor windows' thread waits for files to read, so nothing would wake the interface for them.
 fn watchable(flags: clap_posix_fd_flags) -> bool {
@@ -652,6 +665,8 @@ impl Instance {
         // A plugin that crashed may still call the host from a thread of its own: what the host
         // is made of is left for it, never let go of.
         let leave = |host: Box<clap_host>, data: Box<HostData>, code| {
+            // What it registered as it started is not watched for a copy that never was.
+            data.stop_run_loop();
             let _left = ManuallyDrop::new((host, data));
             stopped(code)
         };
@@ -901,6 +916,12 @@ impl Instance {
             drop(editor);
             self.close_editor();
         }
+        if self.crash().is_some() {
+            // Stopped by a crash, it is called no more: its timers and files would only wake the
+            // interface for nothing.
+            self.data.stop_run_loop();
+            return None;
+        }
         self.data.run_loop.lock().unwrap_or_else(PoisonError::into_inner).next()
     }
 
@@ -1103,10 +1124,7 @@ impl Drop for Instance {
             (*plugin).destroy.inspect(|f| f(plugin));
         });
         // What it left registered (one that crashed could not let go) is watched no longer.
-        let run_loop = std::mem::take(&mut *self.data.run_loop.lock().unwrap_or_else(PoisonError::into_inner));
-        for file in run_loop.files {
-            watch(file.fd, file.flags, false);
-        }
+        self.data.stop_run_loop();
         if self.crash().is_none() {
             // SAFETY: the plugin is destroyed and holds them no more; never used again.
             unsafe {
